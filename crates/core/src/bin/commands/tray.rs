@@ -111,6 +111,9 @@ const MENU_ID_VIEW_LOGS: &str = "freenet.tray.view_logs";
 /// and is auto-started by the service manager), but the ID and dispatch
 /// arm are platform-independent so the unit tests run everywhere.
 const MENU_ID_LAUNCH_AT_LOGIN: &str = "freenet.tray.launch_at_login";
+/// Currently displayed only on macOS; the ID and dispatch arm are
+/// platform-independent so the unit tests run everywhere.
+const MENU_ID_HIDE_DOCK_ICON: &str = "freenet.tray.hide_dock_icon";
 const MENU_ID_QUIT: &str = "freenet.tray.quit";
 
 /// What should happen in response to a menu event. Side-effects (opening
@@ -126,6 +129,7 @@ const MENU_ID_QUIT: &str = "freenet.tray.quit";
 enum MenuDispatch {
     OpenDashboard,
     ToggleLaunchAtLogin,
+    ToggleHideDockIcon,
     Action(TrayAction),
     Quit,
     Unknown,
@@ -141,6 +145,7 @@ fn dispatch_menu_event(event_id: &str) -> MenuDispatch {
         MENU_ID_CHECK_UPDATE => MenuDispatch::Action(TrayAction::CheckUpdate),
         MENU_ID_VIEW_LOGS => MenuDispatch::Action(TrayAction::ViewLogs),
         MENU_ID_LAUNCH_AT_LOGIN => MenuDispatch::ToggleLaunchAtLogin,
+        MENU_ID_HIDE_DOCK_ICON => MenuDispatch::ToggleHideDockIcon,
         MENU_ID_QUIT => MenuDispatch::Quit,
         _ => MenuDispatch::Unknown,
     }
@@ -215,6 +220,10 @@ mod tests {
         assert_eq!(
             dispatch_menu_event(MENU_ID_LAUNCH_AT_LOGIN),
             MenuDispatch::ToggleLaunchAtLogin
+        );
+        assert_eq!(
+            dispatch_menu_event(MENU_ID_HIDE_DOCK_ICON),
+            MenuDispatch::ToggleHideDockIcon
         );
         assert_eq!(dispatch_menu_event(MENU_ID_QUIT), MenuDispatch::Quit);
     }
@@ -432,6 +441,32 @@ mod tests {
             "macOS tray loop must exit on TrayLoopEvent::WrapperExited (#5228)"
         );
     }
+
+    #[test]
+    fn macos_tray_applies_hide_dock_icon_setting() {
+        let src = include_str!("tray.rs");
+        assert!(
+            src.contains(concat!(
+                "event_loop.set_activation_policy(ActivationPolicy::",
+                "Accessory)"
+            )),
+            "macOS tray startup must use the accessory policy when hiding the Dock icon"
+        );
+        assert!(
+            src.contains(concat!(
+                "event_loop.set_activate_ignoring_",
+                "other_apps(false)"
+            )),
+            "hiding the Dock icon must not steal focus at startup"
+        );
+        assert!(
+            src.contains(concat!(
+                "window_target.set_activation_policy_at_",
+                "runtime(policy)"
+            )),
+            "macOS tray toggle must update the activation policy at runtime"
+        );
+    }
 }
 
 // ── Windows + macOS implementation ──────────────────────────────────
@@ -482,6 +517,9 @@ mod platform {
         // OS auto-starts).
         #[cfg(target_os = "macos")]
         launch_at_login_item: CheckMenuItem,
+        /// macOS-only toggle for hiding the Dock icon.
+        #[cfg(target_os = "macos")]
+        hide_dock_icon_item: CheckMenuItem,
     }
 
     impl TrayState {
@@ -510,6 +548,14 @@ mod platform {
                 super::super::service::is_launch_at_login_enabled(),
                 None,
             );
+            #[cfg(target_os = "macos")]
+            let hide_dock_icon_item = CheckMenuItem::with_id(
+                MenuId::new(MENU_ID_HIDE_DOCK_ICON),
+                "Hide Dock Icon",
+                true,
+                super::super::service::is_hide_dock_icon_enabled(),
+                None,
+            );
             let quit_item = menu_item(MENU_ID_QUIT, "Quit", true);
 
             menu.append(&app_header).ok();
@@ -525,6 +571,8 @@ mod platform {
             menu.append(&view_logs).ok();
             #[cfg(target_os = "macos")]
             menu.append(&launch_at_login_item).ok();
+            #[cfg(target_os = "macos")]
+            menu.append(&hide_dock_icon_item).ok();
             menu.append(&PredefinedMenuItem::separator()).ok();
             menu.append(&quit_item).ok();
 
@@ -546,6 +594,8 @@ mod platform {
                 restart_item,
                 #[cfg(target_os = "macos")]
                 launch_at_login_item,
+                #[cfg(target_os = "macos")]
+                hide_dock_icon_item,
             })
         }
 
@@ -557,6 +607,14 @@ mod platform {
         fn refresh_launch_at_login_state(&self) {
             self.launch_at_login_item
                 .set_checked(super::super::service::is_launch_at_login_enabled());
+        }
+
+        /// Refresh the Hide Dock Icon check-state from its marker file after a
+        /// toggle or a failed write so the UI always reflects the stored state.
+        #[cfg(target_os = "macos")]
+        fn refresh_hide_dock_icon_state(&self) {
+            self.hide_dock_icon_item
+                .set_checked(super::super::service::is_hide_dock_icon_enabled());
         }
 
         /// Applies a status update to the tray UI. Returns `true` if the
@@ -634,6 +692,9 @@ mod platform {
                         // expose a Launch at Login item, so this arm is
                         // unreachable here. Noop for future-proofing.
                     }
+                    MenuDispatch::ToggleHideDockIcon => {
+                        // The Hide Dock Icon item is macOS-only. Noop here.
+                    }
                     MenuDispatch::Action(action) => {
                         action_tx.send(action).ok();
                     }
@@ -693,9 +754,19 @@ mod platform {
         use std::time::{Duration, Instant};
         use tao::event::Event;
         use tao::event_loop::{ControlFlow, EventLoopBuilder};
+        use tao::platform::macos::{
+            ActivationPolicy, EventLoopExtMacOS, EventLoopWindowTargetExtMacOS,
+        };
 
         let started = Instant::now();
-        let event_loop = EventLoopBuilder::<TrayLoopEvent>::with_user_event().build();
+        let mut event_loop = EventLoopBuilder::<TrayLoopEvent>::with_user_event().build();
+        if super::super::service::is_hide_dock_icon_enabled() {
+            // Accessory is the menu-bar-only policy: no Dock icon and no
+            // Cmd+Tab entry. tao applies it on didFinishLaunching, before the
+            // event loop starts.
+            event_loop.set_activation_policy(ActivationPolicy::Accessory);
+            event_loop.set_activate_ignoring_other_apps(false);
+        }
         let proxy = event_loop.create_proxy();
 
         // Forward status updates into the tao event loop so they're
@@ -709,7 +780,7 @@ mod platform {
 
         let menu_rx = MenuEvent::receiver();
 
-        event_loop.run(move |event, _window, control_flow| {
+        event_loop.run(move |event, window_target, control_flow| {
             // Wake at least every 100ms to poll muda's menu event channel
             // (muda delivers menu events on its own channel rather than
             // via tao's event stream, so we can't rely on Poll/Wait alone).
@@ -744,6 +815,23 @@ mod platform {
                             tracing::warn!("Failed to toggle Launch at Login: {}", e);
                         }
                         state.refresh_launch_at_login_state();
+                    }
+                    MenuDispatch::ToggleHideDockIcon => {
+                        let hidden = !super::super::service::is_hide_dock_icon_enabled();
+                        match super::super::service::set_hide_dock_icon_enabled(hidden) {
+                            Ok(()) => {
+                                let policy = if hidden {
+                                    ActivationPolicy::Accessory
+                                } else {
+                                    ActivationPolicy::Regular
+                                };
+                                window_target.set_activation_policy_at_runtime(policy);
+                            }
+                            Err(e) => {
+                                tracing::warn!("Failed to toggle Hide Dock Icon: {}", e);
+                            }
+                        }
+                        state.refresh_hide_dock_icon_state();
                     }
                     MenuDispatch::Action(action) => {
                         action_tx.send(action).ok();

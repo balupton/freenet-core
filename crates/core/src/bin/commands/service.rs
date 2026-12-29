@@ -412,6 +412,53 @@ pub(super) fn cli_symlinks_marker_path() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join("freenet").join(".cli-symlinks-setup-attempted"))
 }
 
+/// Path of the macOS "Hide Dock Icon" preference marker. Presence means the
+/// wrapper hides its Dock icon; absence keeps the current default of showing
+/// it.
+#[allow(dead_code)] // Used by the macOS tray only
+pub(super) fn hide_dock_icon_marker_path() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("freenet").join(".hide-dock-icon"))
+}
+
+/// Whether the "Hide Dock Icon" preference is enabled at `marker`.
+#[allow(dead_code)] // Used by the macOS tray only
+pub(super) fn is_hide_dock_icon_enabled_at(marker: &Path) -> bool {
+    marker.exists()
+}
+
+/// Enable or disable the "Hide Dock Icon" preference at `marker`.
+#[allow(dead_code)] // Used by the macOS tray only
+pub(super) fn set_hide_dock_icon_enabled_at(marker: &Path, hide: bool) -> std::io::Result<()> {
+    if hide {
+        if let Some(parent) = marker.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::File::create(marker).map(|_| ())
+    } else {
+        match std::fs::remove_file(marker) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[allow(dead_code)] // Used by the macOS tray only
+pub(super) fn is_hide_dock_icon_enabled() -> bool {
+    hide_dock_icon_marker_path().is_some_and(|p| is_hide_dock_icon_enabled_at(&p))
+}
+
+#[allow(dead_code)] // Used by the macOS tray only
+pub(super) fn set_hide_dock_icon_enabled(hide: bool) -> std::io::Result<()> {
+    let Some(marker) = hide_dock_icon_marker_path() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "could not determine the user data directory",
+        ));
+    };
+    set_hide_dock_icon_enabled_at(&marker, hide)
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(super) fn dashboard_port_is_listening() -> bool {
     use std::net::TcpStream;
@@ -976,6 +1023,34 @@ mod tests {
     #[allow(unused_imports)]
     use super::wrapper::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn hide_dock_icon_marker_roundtrip_and_idempotence() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("freenet").join(".hide-dock-icon");
+
+        assert!(!is_hide_dock_icon_enabled_at(&marker));
+
+        set_hide_dock_icon_enabled_at(&marker, true).unwrap();
+        assert!(is_hide_dock_icon_enabled_at(&marker));
+
+        set_hide_dock_icon_enabled_at(&marker, false).unwrap();
+        assert!(!is_hide_dock_icon_enabled_at(&marker));
+
+        // Disabling an already-disabled preference is a no-op.
+        set_hide_dock_icon_enabled_at(&marker, false).unwrap();
+    }
+
+    #[test]
+    fn hide_dock_icon_marker_path_uses_the_freenet_data_dir() {
+        if let Some(path) = hide_dock_icon_marker_path() {
+            assert!(
+                path.ends_with("freenet/.hide-dock-icon"),
+                "unexpected hide-dock-icon marker path: {}",
+                path.display()
+            );
+        }
+    }
 
     /// Return the section header (e.g. `[Unit]`, `[Service]`) that a given `key=`
     /// directive line appears under in a generated systemd unit, or `None` if the
